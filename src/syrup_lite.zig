@@ -124,14 +124,15 @@ pub const Value = union(enum) {
 // ============================================================
 
 pub const Encoder = struct {
+    allocator: Allocator,
     output: ArrayList(u8),
 
     pub fn init(allocator: Allocator) Encoder {
-        return .{ .output = ArrayList(u8).init(allocator) };
+        return .{ .allocator = allocator, .output = .empty };
     }
 
     pub fn deinit(self: *Encoder) void {
-        self.output.deinit();
+        self.output.deinit(self.allocator);
     }
 
     pub fn result(self: *const Encoder) []const u8 {
@@ -140,71 +141,71 @@ pub const Encoder = struct {
 
     pub fn encode(self: *Encoder, value: Value) !void {
         switch (value) {
-            .boolean => |v| try self.output.append(if (v) 't' else 'f'),
+            .boolean => |v| try self.output.append(self.allocator, if (v) 't' else 'f'),
             .positive_int => |v| {
                 try self.writeDecimal(v);
-                try self.output.append('+');
+                try self.output.append(self.allocator, '+');
             },
             .negative_int => |v| {
                 try self.writeDecimal(v);
-                try self.output.append('-');
+                try self.output.append(self.allocator, '-');
             },
             .float_single => |v| {
-                try self.output.append('F');
+                try self.output.append(self.allocator, 'F');
                 var bytes = @as([4]u8, @bitCast(v));
                 if (comptime @import("builtin").target.cpu.arch.endian() == .little) {
                     mem.reverse(u8, &bytes);
                 }
-                try self.output.appendSlice(&bytes);
+                try self.output.appendSlice(self.allocator, &bytes);
             },
             .float_double => |v| {
-                try self.output.append('D');
+                try self.output.append(self.allocator, 'D');
                 var bytes = @as([8]u8, @bitCast(v));
                 if (comptime @import("builtin").target.cpu.arch.endian() == .little) {
                     mem.reverse(u8, &bytes);
                 }
-                try self.output.appendSlice(&bytes);
+                try self.output.appendSlice(self.allocator, &bytes);
             },
             .bytestring => |v| {
                 try self.writeDecimal(v.len);
-                try self.output.append(':');
-                try self.output.appendSlice(v);
+                try self.output.append(self.allocator, ':');
+                try self.output.appendSlice(self.allocator, v);
             },
             .string => |v| {
                 try self.writeDecimal(v.len);
-                try self.output.append('"');
-                try self.output.appendSlice(v);
+                try self.output.append(self.allocator, '"');
+                try self.output.appendSlice(self.allocator, v);
             },
             .symbol => |v| {
                 try self.writeDecimal(v.len);
-                try self.output.append('\'');
-                try self.output.appendSlice(v);
+                try self.output.append(self.allocator, '\'');
+                try self.output.appendSlice(self.allocator, v);
             },
             .list => |items| {
-                try self.output.append('[');
+                try self.output.append(self.allocator, '[');
                 for (items) |item| try self.encode(item);
-                try self.output.append(']');
+                try self.output.append(self.allocator, ']');
             },
             .dict => |entries| {
-                try self.output.append('{');
+                try self.output.append(self.allocator, '{');
                 // entries assumed pre-sorted by canonical key encoding
                 for (entries) |entry| {
                     try self.encode(entry.key);
                     try self.encode(entry.value);
                 }
-                try self.output.append('}');
+                try self.output.append(self.allocator, '}');
             },
             .record => |rec| {
-                try self.output.append('<');
+                try self.output.append(self.allocator, '<');
                 try self.encode(rec.label.*);
                 for (rec.fields) |field| try self.encode(field);
-                try self.output.append('>');
+                try self.output.append(self.allocator, '>');
             },
             .set => |items| {
-                try self.output.append('#');
+                try self.output.append(self.allocator, '#');
                 // items assumed pre-sorted by canonical encoding
                 for (items) |item| try self.encode(item);
-                try self.output.append('$');
+                try self.output.append(self.allocator, '$');
             },
         }
     }
@@ -214,7 +215,7 @@ pub const Encoder = struct {
         const n: u64 = @intCast(value);
         var len: usize = 0;
         if (n == 0) {
-            try self.output.append('0');
+            try self.output.append(self.allocator, '0');
             return;
         }
         var v = n;
@@ -225,7 +226,7 @@ pub const Encoder = struct {
         // reverse
         var i: usize = 0;
         while (i < len) : (i += 1) {
-            try self.output.append(buf[len - 1 - i]);
+            try self.output.append(self.allocator, buf[len - 1 - i]);
         }
     }
 };
@@ -304,12 +305,18 @@ pub const Decoder = struct {
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
             if (c >= '0' and c <= '9') {
-                result = result * 10 + (c - '0');
+                const m = @mulWithOverflow(result, 10);
+                if (m[1] != 0) return error.InvalidInteger;
+                const s = @addWithOverflow(m[0], @as(u64, c - '0'));
+                if (s[1] != 0) return error.InvalidInteger;
+                result = s[0];
                 self.pos += 1;
                 count += 1;
             } else break;
         }
         if (count == 0) return error.InvalidInteger;
+        // Canonical Syrup forbids leading zeros ("0" itself is fine).
+        if (count > 1 and self.input[self.pos - count] == '0') return error.InvalidInteger;
         return result;
     }
 
@@ -332,8 +339,9 @@ pub const Decoder = struct {
     const ByteTag = enum { bytestring, string, symbol };
 
     fn readBytes(self: *Decoder, len: u64, tag: ByteTag) DecodeError!Value {
+        if (len > self.input.len - self.pos) return error.UnexpectedEnd;
         const n: usize = @intCast(len);
-        if (self.pos + n > self.input.len) return error.UnexpectedEnd;
+        if (tag != .bytestring and !std.unicode.utf8ValidateSlice(self.input[self.pos .. self.pos + n])) return error.InvalidUtf8;
         const data = try self.allocator.dupe(u8, self.input[self.pos .. self.pos + n]);
         self.pos += n;
         return switch (tag) {
@@ -345,39 +353,39 @@ pub const Decoder = struct {
 
     fn decodeList(self: *Decoder) DecodeError!Value {
         self.pos += 1; // skip '['
-        var items = ArrayList(Value).init(self.allocator);
+        var items: ArrayList(Value) = .empty;
         errdefer {
             for (items.items) |item| item.deinit(self.allocator);
-            items.deinit();
+            items.deinit(self.allocator);
         }
         while (self.pos < self.input.len and self.input[self.pos] != ']') {
             const item = try self.decode();
-            try items.append(item);
+            try items.append(self.allocator, item);
         }
         if (self.pos >= self.input.len) return error.UnexpectedEnd;
         self.pos += 1; // skip ']'
-        return Value{ .list = try items.toOwnedSlice() };
+        return Value{ .list = try items.toOwnedSlice(self.allocator) };
     }
 
     fn decodeDict(self: *Decoder) DecodeError!Value {
         self.pos += 1; // skip '{'
-        var entries = ArrayList(Value.DictEntry).init(self.allocator);
+        var entries: ArrayList(Value.DictEntry) = .empty;
         errdefer {
             for (entries.items) |entry| {
                 entry.key.deinit(self.allocator);
                 entry.value.deinit(self.allocator);
             }
-            entries.deinit();
+            entries.deinit(self.allocator);
         }
         while (self.pos < self.input.len and self.input[self.pos] != '}') {
             const key = try self.decode();
             errdefer key.deinit(self.allocator);
             const val = try self.decode();
-            try entries.append(.{ .key = key, .value = val });
+            try entries.append(self.allocator, .{ .key = key, .value = val });
         }
         if (self.pos >= self.input.len) return error.UnexpectedEnd;
         self.pos += 1; // skip '}'
-        return Value{ .dict = try entries.toOwnedSlice() };
+        return Value{ .dict = try entries.toOwnedSlice(self.allocator) };
     }
 
     fn decodeRecord(self: *Decoder) DecodeError!Value {
@@ -390,37 +398,37 @@ pub const Decoder = struct {
             self.allocator.destroy(label_ptr);
         }
 
-        var fields = ArrayList(Value).init(self.allocator);
+        var fields: ArrayList(Value) = .empty;
         errdefer {
             for (fields.items) |field| field.deinit(self.allocator);
-            fields.deinit();
+            fields.deinit(self.allocator);
         }
         while (self.pos < self.input.len and self.input[self.pos] != '>') {
             const field = try self.decode();
-            try fields.append(field);
+            try fields.append(self.allocator, field);
         }
         if (self.pos >= self.input.len) return error.UnexpectedEnd;
         self.pos += 1; // skip '>'
         return Value{ .record = .{
             .label = label_ptr,
-            .fields = try fields.toOwnedSlice(),
+            .fields = try fields.toOwnedSlice(self.allocator),
         } };
     }
 
     fn decodeSet(self: *Decoder) DecodeError!Value {
         self.pos += 1; // skip '#'
-        var items = ArrayList(Value).init(self.allocator);
+        var items: ArrayList(Value) = .empty;
         errdefer {
             for (items.items) |item| item.deinit(self.allocator);
-            items.deinit();
+            items.deinit(self.allocator);
         }
         while (self.pos < self.input.len and self.input[self.pos] != '$') {
             const item = try self.decode();
-            try items.append(item);
+            try items.append(self.allocator, item);
         }
         if (self.pos >= self.input.len) return error.UnexpectedEnd;
         self.pos += 1; // skip '$'
-        return Value{ .set = try items.toOwnedSlice() };
+        return Value{ .set = try items.toOwnedSlice(self.allocator) };
     }
 };
 
@@ -433,11 +441,11 @@ pub fn encodeStruct(encoder: *Encoder, value: anytype) !void {
     const info = @typeInfo(T);
 
     switch (info) {
-        .Bool => try encoder.encode(Value{ .boolean = value }),
-        .Int => |int_info| {
+        .bool => try encoder.encode(Value{ .boolean = value }),
+        .int => |int_info| {
             if (int_info.signedness == .signed) {
                 if (value < 0) {
-                    try encoder.encode(Value{ .negative_int = @intCast(-@as(i64, value)) });
+                    try encoder.encode(Value{ .negative_int = @intCast(@abs(value)) });
                 } else {
                     try encoder.encode(Value{ .positive_int = @intCast(value) });
                 }
@@ -445,37 +453,37 @@ pub fn encodeStruct(encoder: *Encoder, value: anytype) !void {
                 try encoder.encode(Value{ .positive_int = @intCast(value) });
             }
         },
-        .Float => |float_info| {
+        .float => |float_info| {
             if (float_info.bits <= 32) {
                 try encoder.encode(Value{ .float_single = @floatCast(value) });
             } else {
                 try encoder.encode(Value{ .float_double = @floatCast(value) });
             }
         },
-        .Pointer => |ptr_info| {
-            if (ptr_info.size == .Slice and ptr_info.child == u8) {
+        .pointer => |ptr_info| {
+            if (ptr_info.size == .slice and ptr_info.child == u8) {
                 try encoder.encode(Value{ .string = value });
-            } else if (ptr_info.size == .Slice) {
+            } else if (ptr_info.size == .slice) {
                 try encoder.encode(Value{ .list = &.{} }); // TODO: proper slice encoding
             } else {
                 try encodeStruct(encoder, value.*);
             }
         },
-        .Struct => |struct_info| {
+        .@"struct" => |struct_info| {
             // Encode struct as a Syrup record with symbol label
             const name = @typeName(T);
-            try encoder.output.append('<');
+            try encoder.output.append(encoder.allocator, '<');
             // label
             try encoder.writeDecimal(name.len);
-            try encoder.output.append('\'');
-            try encoder.output.appendSlice(name);
+            try encoder.output.append(encoder.allocator, '\'');
+            try encoder.output.appendSlice(encoder.allocator, name);
             // fields
-            inline for (struct_info.fields) |field| {
-                try encodeStruct(encoder, @field(value, field.name));
+            inline for (struct_info.field_names) |field_name| {
+                try encodeStruct(encoder, @field(value, field_name));
             }
-            try encoder.output.append('>');
+            try encoder.output.append(encoder.allocator, '>');
         },
-        .Optional => {
+        .optional => {
             if (value) |v| {
                 try encodeStruct(encoder, v);
             } else {
@@ -742,4 +750,44 @@ test "comptime struct encoding" {
     const result = enc.result();
     try std.testing.expect(result[0] == '<'); // record open
     try std.testing.expect(result[result.len - 1] == '>'); // record close
+}
+
+test "decode rejects integer overflow instead of panicking" {
+    var dec = Decoder.init(std.testing.allocator, "18446744073709551616+");
+    try std.testing.expectError(error.InvalidInteger, dec.decode());
+    var dec2 = Decoder.init(std.testing.allocator, "18446744073709551615+");
+    const v = try dec2.decode();
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), v.positive_int);
+}
+
+test "decode rejects huge length prefix without overflow" {
+    var dec = Decoder.init(std.testing.allocator, "18446744073709551615:x");
+    try std.testing.expectError(error.UnexpectedEnd, dec.decode());
+}
+
+test "encodeStruct handles minInt(i64)" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try encodeStruct(&enc, @as(i64, std.math.minInt(i64)));
+    try std.testing.expectEqualStrings("9223372036854775808-", enc.result());
+}
+
+test "decode rejects non-canonical leading zeros" {
+    var dec = Decoder.init(std.testing.allocator, "007+");
+    try std.testing.expectError(error.InvalidInteger, dec.decode());
+    var dec2 = Decoder.init(std.testing.allocator, "02\"hi");
+    try std.testing.expectError(error.InvalidInteger, dec2.decode());
+    var dec3 = Decoder.init(std.testing.allocator, "0+");
+    try std.testing.expectEqual(@as(u64, 0), (try dec3.decode()).positive_int);
+}
+
+test "decode rejects invalid UTF-8 in strings and symbols but not bytestrings" {
+    var dec = Decoder.init(std.testing.allocator, "2\"\xc3\x28");
+    try std.testing.expectError(error.InvalidUtf8, dec.decode());
+    var dec2 = Decoder.init(std.testing.allocator, "1'\xff");
+    try std.testing.expectError(error.InvalidUtf8, dec2.decode());
+    var dec3 = Decoder.init(std.testing.allocator, "1:\xff");
+    const v = try dec3.decode();
+    defer v.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, "\xff", v.bytestring);
 }

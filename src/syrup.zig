@@ -1208,6 +1208,8 @@ pub const ParseError = error{
     /// value — wire malleability, a bytes-identity hazard for CIDs / capability
     /// nullifiers. Canonical serialization must reject them.
     NonCanonical,
+    /// A string or symbol payload is not valid UTF-8 (Syrup requires UTF-8).
+    InvalidUtf8,
     /// A single-value decode consumed one valid value but bytes remained.
     /// Call `decodeStream` when multiple concatenated values are intended.
     TrailingData,
@@ -1495,6 +1497,7 @@ pub const Parser = struct {
                 }
                 const data = self.input[self.pos .. self.pos + usize_len];
                 self.pos += usize_len;
+                if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
                 return Value{ .string = data };
             },
             '\'' => {
@@ -1508,6 +1511,7 @@ pub const Parser = struct {
                 }
                 const data = self.input[self.pos .. self.pos + usize_len];
                 self.pos += usize_len;
+                if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
                 return Value{ .symbol = data };
             },
             else => {
@@ -3819,4 +3823,15 @@ test "merge: legacy B-form reads leniently, re-encodes in decimal, rejected when
     @memset(huge[0..1299], '9');
     huge[1299] = '+';
     try std.testing.expectError(error.Overflow, decode(huge, a));
+}
+
+test "decode rejects invalid UTF-8 in strings and symbols, allows it in bytes" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidUtf8, decode("2\"\xc3\x28", a));
+    try std.testing.expectError(error.InvalidUtf8, decode("1'\xff", a));
+    try std.testing.expectError(error.InvalidUtf8, decodeCanonical("1'\xff", a));
+    const v = try decode("1:\xff", a);
+    try std.testing.expectEqualSlices(u8, "\xff", v.bytes);
+    const ok = try decode("4\"h\xc3\xa9!", a);
+    try std.testing.expectEqualSlices(u8, "h\xc3\xa9!", ok.string);
 }

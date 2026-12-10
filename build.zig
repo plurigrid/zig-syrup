@@ -441,6 +441,15 @@ pub fn build(b: *std.Build) void {
     });
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
+    // Tests for syrup_lite.zig (embeddable codec; kept wire-identical to syrup.zig)
+    const lite_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/syrup_lite.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const lite_tests = b.addTest(.{ .root_module = lite_test_mod });
+    const run_lite_tests = b.addRunArtifact(lite_tests);
+
     // Create test module for xev_io.zig
     const xev_test_mod = b.createModule(.{
         .root_source_file = b.path("src/xev_io.zig"),
@@ -2526,6 +2535,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_tests.step);
+    test_step.dependOn(&run_lite_tests.step);
     test_step.dependOn(&run_color_memo_tests.step);
     test_step.dependOn(&run_stranded_tests.step); // run tests in the 8 novel files
     test_step.dependOn(&run_cap_tests.step);
