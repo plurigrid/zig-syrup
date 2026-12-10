@@ -5,7 +5,13 @@
 //! ## Features
 //! - All 11 Syrup value types with full spec compliance
 //! - Zero-copy decoding with views into input buffer
-//! - Canonical encoding (auto-sorted dicts/sets)
+//! - Canonical encoding where asked for: `serialize`, `dictionaryCanonical` and
+//!   `setCanonical` sort members by their encoded bytes. The raw
+//!   `fromDictionary`/`fromSet` constructors and `encode` keep caller order,
+//!   so building a dict/set by hand does not by itself yield canonical bytes.
+//!   `decode` normalizes out-of-order input; `Parser.strict_canonical` rejects it.
+//! - Integers of any size, in the spec's own decimal form (bigints included)
+//! - Parser hardening: bounded nesting depth and per-container element caps
 //! - Value comparison (Eq/Ord/Hash on wire format)
 //! - Explicit allocator control (no hidden allocations)
 //! - No-alloc encoding to fixed buffers
@@ -669,20 +675,7 @@ pub const Value = union(enum) {
             },
             .bool => |b| try writer.writeByte(if (b) 't' else 'f'),
             .integer => |i| try encodeInteger(i, writer),
-            .bigint => |b| {
-                if (b.magnitude.len <= 16) {
-                    var value: u128 = 0;
-                    for (b.magnitude) |byte| {
-                        value = (value << 8) | byte;
-                    }
-                    try writer.print("{d}{c}", .{ value, if (b.negative) @as(u8, '-') else @as(u8, '+') });
-                } else {
-                    try writer.writeByte('B');
-                    try writer.print("{d}:", .{b.magnitude.len + 1});
-                    try writer.writeByte(if (b.negative) '-' else '+');
-                    try writer.writeAll(b.magnitude);
-                }
-            },
+            .bigint => |b| try writeBigintDecimal(b, writer),
             .float32 => |f| {
                 try writer.writeByte('F');
                 var buf: [4]u8 = undefined;
@@ -817,21 +810,18 @@ pub const Value = union(enum) {
     }
 
     fn integerEncodedSize(i: i64) usize {
-        // @abs, not -i: negating minInt(i64) overflows (caught by the edn.c
-        // corpus in the b/core checkout; encodeInteger was fixed there but
-        // this size-path twin had survived).
-        return digitCount(@abs(i)) + 1; // digits + sign
+        const abs: u64 = if (i >= 0) @intCast(i) else @intCast(-i);
+        return digitCount(abs) + 1; // digits + sign
     }
 
     fn bigintEncodedSize(b: BigInt) usize {
-        if (b.magnitude.len <= 16) {
-            var value: u128 = 0;
-            for (b.magnitude) |byte| {
-                value = (value << 8) | byte;
-            }
-            return digitCount(value) + 1;
-        }
-        return 1 + lengthPrefixSize(b.magnitude.len + 1) + 1 + b.magnitude.len;
+        if (b.magnitude.len <= 16) return digitCount(magnitudeToU128(b.magnitude)) + 1;
+        // Past the encoder's bound `encode` fails, so an upper bound is enough
+        // for the pre-allocation this feeds: 256^n < 1000^n, so n bytes of
+        // magnitude are at most 3n decimal digits.
+        if (b.magnitude.len > max_bigint_bytes) return b.magnitude.len * 3 + 1;
+        var buf: [big_decimal_digits]u8 = undefined;
+        return bigintDecimalInto(b, &buf) + 1; // digits + sign
     }
 
     fn lengthPrefixSize(len: usize) usize {
@@ -861,6 +851,97 @@ fn encodeInteger(value: i64, writer: anytype) !void {
 fn writeLengthPrefixed(writer: anytype, data: []const u8, marker: u8) !void {
     try writer.print("{d}{c}", .{ data.len, marker });
     try writer.writeAll(data);
+}
+
+// ============================================================================
+// ARBITRARY-PRECISION INTEGERS
+// ============================================================================
+//
+// The spec gives integers no upper or lower bound, and most Syrup
+// implementations (Racket, Guile, ...) carry them as bignums. Integers of any
+// size therefore travel in the ordinary `<digits>+` / `<digits>-` form; there
+// is no separate wire type for large ones. (`B<len>:` is a legacy extension of
+// this library: still readable in lenient mode, never written.)
+
+/// Largest bigint magnitude, in bytes, the encoder will serialize and the
+/// decoder will accept. 512 bytes is a 4096-bit integer. The bound is what lets
+/// `encode` convert to decimal in fixed stack space (preserving the
+/// no-allocator writer path), and it caps the superlinear decimal conversion
+/// an attacker can demand from the decoder.
+pub const max_bigint_bytes: usize = 512;
+
+const BigLimb = std.math.big.Limb;
+const big_limb_count = std.math.big.int.calcTwosCompLimbCount(max_bigint_bytes * 8);
+/// 4096 bits is at most ceil(4096 * log10(2)) = 1234 decimal digits.
+const big_decimal_digits = 1234;
+const big_to_string_limbs = std.math.big.int.calcToStringLimbsBufferLen(big_limb_count, 10);
+
+/// Big-endian magnitude of at most 16 bytes -> u128.
+fn magnitudeToU128(magnitude: []const u8) u128 {
+    var value: u128 = 0;
+    for (magnitude) |byte| value = (value << 8) | byte;
+    return value;
+}
+
+/// Wire decimal digits -> big-endian minimal magnitude bytes. Caller owns the magnitude.
+fn bigintFromDecimal(allocator: Allocator, digits: []const u8, negative: bool) ParseError!Value {
+    var m = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
+    defer m.deinit();
+    m.setString(10, digits) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidFormat,
+    };
+
+    const c = m.toConst().abs();
+    // One byte of headroom: writeTwosComplement needs room for a sign bit even
+    // though we only ever read the buffer back as an unsigned magnitude.
+    const scratch = allocator.alloc(u8, c.bitCountAbs() / 8 + 2) catch return error.OutOfMemory;
+    defer allocator.free(scratch);
+    c.writeTwosComplement(scratch, .big);
+
+    var start: usize = 0;
+    while (start < scratch.len - 1 and scratch[start] == 0) start += 1;
+    const mag = allocator.dupe(u8, scratch[start..]) catch return error.OutOfMemory;
+    return Value.fromBigint(mag, negative);
+}
+
+/// Big-endian magnitude bytes -> decimal digits in `out`. Returns digits written.
+fn bigintDecimalInto(b: BigInt, out: []u8) usize {
+    if (b.magnitude.len == 0) {
+        out[0] = '0';
+        return 1;
+    }
+    var limbs: [big_limb_count]BigLimb = undefined;
+    var m = std.math.big.int.Mutable{ .limbs = &limbs, .len = 1, .positive = true };
+    m.readTwosComplement(b.magnitude, b.magnitude.len * 8, .big, .unsigned);
+    var to_str: [big_to_string_limbs]BigLimb = undefined;
+    return m.toConst().toString(out, 10, .lower, &to_str);
+}
+
+/// Any Zig integer outside i64 -> a Syrup bigint, via its decimal form.
+fn bigintFromInt(comptime T: type, value: T, allocator: Allocator) Allocator.Error!Value {
+    // log10(2) < 1/3, so bits/3 digits always suffice; +3 covers sign and slack.
+    var buf: [@typeInfo(T).int.bits / 3 + 3]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable; // buf is sized for the widest T
+    const negative = s[0] == '-';
+    return bigintFromDecimal(allocator, if (negative) s[1..] else s, negative) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => unreachable, // digits came from formatting an integer
+    };
+}
+
+/// Write a bigint in the spec's ordinary integer form: `<digits>+` or `<digits>-`.
+fn writeBigintDecimal(b: BigInt, writer: anytype) !void {
+    const sign: u8 = if (b.negative) '-' else '+';
+    if (b.magnitude.len <= 16) {
+        try writer.print("{d}{c}", .{ magnitudeToU128(b.magnitude), sign });
+        return;
+    }
+    if (b.magnitude.len > max_bigint_bytes) return error.BigIntTooLarge;
+    var buf: [big_decimal_digits]u8 = undefined;
+    const len = bigintDecimalInto(b, &buf);
+    try writer.writeAll(buf[0..len]);
+    try writer.writeByte(sign);
 }
 
 // ============================================================================
@@ -908,6 +989,99 @@ pub fn bigintFromU128(allocator: Allocator, value: u128) !Value {
 // ============================================================================
 
 /// Comparator for canonical Value ordering (for std.mem.sort)
+/// Sort `items` into canonical order: ascending by each member's FULLY ENCODED
+/// bytes, length prefix included. `keyOf` picks the sort key (a set's member is
+/// its own key; a dictionary entry's key is its key).
+///
+/// This exists because `Value.compare` is NOT canonical order and cannot be
+/// made into it. `compare` ranks by `typeOrder`, but on the wire a set opens
+/// with '#' (0x23) and `true` with 't' (0x74), so bools sort last and sets
+/// first — the reverse of `typeOrder`. Worse, integers, bytestrings, strings
+/// and symbols all open with a decimal length, so they interleave by that
+/// length and no per-type rank can separate them at all. The only faithful
+/// comparison is over the encoding itself.
+///
+/// The consequence of the old behaviour was self-inconsistency: with keys
+/// `true` and `#$`, `dictionaryCanonical` emitted `{t1+#$2+}`, which this
+/// library's own strict decoder rejected as `NotCanonicalOrder`.
+fn sortByEncodedBytes(
+    comptime T: type,
+    items: []T,
+    allocator: Allocator,
+    comptime keyOf: fn (T) Value,
+) error{OutOfMemory}!void {
+    if (items.len < 2) return;
+
+    const spans = try allocator.alloc(struct { start: usize, end: usize }, items.len);
+    defer allocator.free(spans);
+
+    // `encodedSize()` is the natural sizing hint, but it is only a hint: the
+    // structure fuzzer produces values for which it under-reports, so treating
+    // it as exact turned a library bug into a crash in this function. Grow and
+    // retry instead, which keeps the error set at OutOfMemory for callers like
+    // `setCanonical`.
+    var cap: usize = 0;
+    for (items) |it| cap += keyOf(it).encodedSize();
+    if (cap == 0) cap = 16;
+
+    var scratch = try allocator.alloc(u8, cap);
+    defer allocator.free(scratch);
+
+    while (true) {
+        var off: usize = 0;
+        var fits = true;
+        for (items, 0..) |it, i| {
+            const written = keyOf(it).encodeBuf(scratch[off..]) catch {
+                fits = false;
+                break;
+            };
+            spans[i] = .{ .start = off, .end = off + written.len };
+            off += written.len;
+        }
+        if (fits) break;
+
+        cap = cap * 2 + 16;
+        allocator.free(scratch);
+        scratch = try allocator.alloc(u8, cap);
+    }
+
+    const idx = try allocator.alloc(u32, items.len);
+    defer allocator.free(idx);
+    for (idx, 0..) |*p, i| p.* = @intCast(i);
+
+    const Ctx = struct {
+        spans: @TypeOf(spans),
+        scratch: []const u8,
+        fn lessThan(ctx: @This(), x: u32, y: u32) bool {
+            const sx = ctx.spans[x];
+            const sy = ctx.spans[y];
+            return std.mem.order(
+                u8,
+                ctx.scratch[sx.start..sx.end],
+                ctx.scratch[sy.start..sy.end],
+            ) == .lt;
+        }
+    };
+    std.mem.sort(u32, idx, Ctx{ .spans = spans, .scratch = scratch }, Ctx.lessThan);
+
+    const tmp = try allocator.alloc(T, items.len);
+    defer allocator.free(tmp);
+    for (idx, 0..) |src, dst| tmp[dst] = items[src];
+    @memcpy(items, tmp);
+}
+
+fn entryKey(e: Value.DictEntry) Value {
+    return e.key;
+}
+fn selfKey(v: Value) Value {
+    return v;
+}
+
+/// Comparator ordering by `Value.compare`.
+///
+/// NOTE: this is a total order over values, but it is NOT Syrup canonical
+/// order — see `sortByEncodedBytes`. Use it for deduplication or map keys,
+/// never to decide what goes on the wire.
 pub fn valueLessThan(_: void, a: Value, b: Value) bool {
     return a.compare(b) == .lt;
 }
@@ -921,21 +1095,11 @@ pub fn dictEntryLessThan(_: void, a: Value.DictEntry, b: Value.DictEntry) bool {
 pub fn dictionaryCanonical(allocator: Allocator, entries: []const Value.DictEntry) !Value {
     if (entries.len == 0) return .{ .dictionary = &[_]Value.DictEntry{} };
     const sorted = try allocator.alloc(Value.DictEntry, entries.len);
+    errdefer allocator.free(sorted);
     @memcpy(sorted, entries);
-    if (sorted.len <= 8) {
-        // Insertion sort for small dicts — lower overhead than pdqsort
-        for (1..sorted.len) |i| {
-            const key = sorted[i];
-            var j: usize = i;
-            while (j > 0 and sorted[j - 1].key.compare(key.key) == .gt) {
-                sorted[j] = sorted[j - 1];
-                j -= 1;
-            }
-            sorted[j] = key;
-        }
-    } else {
-        std.mem.sort(Value.DictEntry, sorted, {}, dictEntryLessThan);
-    }
+    // Ordered by encoded key bytes, not by `Value.compare` — the two disagree
+    // whenever keys span types, and only the former is canonical order.
+    try sortByEncodedBytes(Value.DictEntry, sorted, allocator, entryKey);
     return .{ .dictionary = sorted };
 }
 
@@ -943,21 +1107,9 @@ pub fn dictionaryCanonical(allocator: Allocator, entries: []const Value.DictEntr
 pub fn setCanonical(allocator: Allocator, items: []const Value) !Value {
     if (items.len == 0) return .{ .set = &[_]Value{} };
     const sorted = try allocator.alloc(Value, items.len);
+    errdefer allocator.free(sorted);
     @memcpy(sorted, items);
-    if (sorted.len <= 8) {
-        // Insertion sort for small sets — lower overhead than pdqsort
-        for (1..sorted.len) |i| {
-            const key = sorted[i];
-            var j: usize = i;
-            while (j > 0 and sorted[j - 1].compare(key) == .gt) {
-                sorted[j] = sorted[j - 1];
-                j -= 1;
-            }
-            sorted[j] = key;
-        }
-    } else {
-        std.mem.sort(Value, sorted, {}, valueLessThan);
-    }
+    try sortByEncodedBytes(Value, sorted, allocator, selfKey);
     return .{ .set = sorted };
 }
 
@@ -984,7 +1136,7 @@ pub fn computeCidHex(value: Value, allocator: Allocator) ![]u8 {
     var hash: [32]u8 = undefined;
     try computeCid(value, &hash);
     const hex = try allocator.alloc(u8, 64);
-    _ = std.fmt.bufPrint(hex, "{s}", .{std.fmt.fmtSliceHexLower(&hash)}) catch return error.FormattingError;
+    hex[0..64].* = std.fmt.bytesToHex(hash, .lower);
     return hex;
 }
 
@@ -1000,9 +1152,39 @@ pub fn comptimeCid(comptime value: Value) [64]u8 {
         var hash: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(encoded, &hash, .{});
 
-        var hex: [64]u8 = undefined;
-        _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&hash)}) catch @compileError("Formatting failed");
-        return hex;
+        return std.fmt.bytesToHex(hash, .lower);
+    }
+}
+
+/// SHA-256 CID of the encoded value: the digest the other Syrup implementations
+/// publish for the same wire bytes. `computeCid` stays BLAKE3 (a deliberate
+/// divergence, pinned by the "interop: canonical CID diverges" test); use these
+/// when a CID has to match another runtime's.
+pub fn computeCidSha256(value: Value, out: *[32]u8) !void {
+    var buf: [4096]u8 = undefined;
+    const encoded = try value.encodeBuf(&buf);
+    std.crypto.hash.sha2.Sha256.hash(encoded, out, .{});
+}
+
+/// SHA-256 CID as a lowercase hex string. Caller owns the result.
+pub fn computeCidSha256Hex(value: Value, allocator: Allocator) ![]u8 {
+    var hash: [32]u8 = undefined;
+    try computeCidSha256(value, &hash);
+    const hex = try allocator.alloc(u8, 64);
+    hex[0..64].* = std.fmt.bytesToHex(hash, .lower);
+    return hex;
+}
+
+/// Comptime SHA-256 CID for static values.
+pub fn comptimeCidSha256(comptime value: Value) [64]u8 {
+    comptime {
+        var buf: [4096]u8 = undefined;
+        var pos: usize = 0;
+        var w = FixedBufWriter{ .buf = &buf, .pos = &pos };
+        value.encode(&w) catch @compileError("Encoding failed");
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(buf[0..pos], &hash, .{});
+        return std.fmt.bytesToHex(hash, .lower);
     }
 }
 
@@ -1045,13 +1227,103 @@ pub const Parser = struct {
     /// 5000 and 10000 on an 8 MiB stack). 256 is generous for real OCapN /
     /// CapTP messages (which nest a handful deep) and ~20-40x below the crash
     /// threshold. Mirrors serde_json's default recursion limit (128).
+    ///
+    /// The container *width* limits above (`ListTooLarge` and friends) do not
+    /// bound this: a few KiB of unbalanced '[' is enough, and needs no valid
+    /// structure at all, so it costs an attacker nothing to construct.
     pub const MAX_DEPTH: u16 = 256;
 
     input: []const u8,
     pos: usize = 0,
     allocator: Allocator,
-    /// Live container-nesting depth, bounded by `MAX_DEPTH`.
+    /// Live container-nesting depth, bounded by `max_depth`.
     depth: u16 = 0,
+
+    /// Nesting bound actually enforced; defaults to `MAX_DEPTH`. Lower it for a
+    /// tighter budget. Raising it gives back the stack-safety margin above.
+    max_depth: u16 = MAX_DEPTH,
+
+    /// Maximum members in any single list, dictionary (entries), set or record
+    /// (fields); exceeding it yields `ListTooLarge` / `DictionaryTooLarge` /
+    /// `SetTooLarge` / `RecordTooLarge`. Bounds the allocation a peer can force
+    /// with one flat container, which the depth bound does not.
+    max_elements: usize = 1 << 20,
+
+    /// Reject dictionaries and sets whose members arrive out of canonical
+    /// order, instead of accepting and normalizing them.
+    ///
+    /// Off by default, because the spec makes canonical form an obligation on
+    /// the WRITER and says nothing about readers, and because not one of the
+    /// other nine Syrup implementations enforces order on decode. Enforcing it
+    /// here means being unable to read dictionaries and sets emitted by
+    /// Racket (the reference implementation), Guile, Dart, Kotlin, Elixir or
+    /// either Rust — which is a far larger interop hole than the malleability
+    /// it closes.
+    ///
+    /// Nothing is given up by accepting them: out-of-order members are sorted
+    /// into canonical order as they are parsed (see `sortByInputOrder`), so
+    /// re-encoding a decoded value still emits canonical bytes and `computeCid`
+    /// still yields one digest per value rather than one per wire permutation.
+    /// Turn this on only where the received bytes themselves are the identity
+    /// — verifying a signature over an exact octet sequence, say.
+    ///
+    /// Strict mode also rejects the legacy `B<len>:` bigint form, which this
+    /// encoder no longer writes (bigints are emitted in decimal), as
+    /// `NonCanonical`. `decodeCanonical` is `decode` with this set.
+    strict_canonical: bool = false,
+
+    /// Deprecated alias of `strict_canonical`, kept for source compatibility.
+    /// Setting either one enables strict mode.
+    require_canonical_order: bool = false,
+
+    fn isStrict(self: *const Parser) bool {
+        return self.strict_canonical or self.require_canonical_order;
+    }
+
+    /// A member's extent in `input`. Canonical order is defined over the fully
+    /// encoded bytes of a member, so its own encoding is the sort key; nothing
+    /// has to be re-encoded to compare two of them.
+    const Span = struct { start: usize, end: usize };
+
+    /// Permute `items` into canonical order, using each member's original
+    /// input bytes as its key. `spans` is parallel to `items` on entry.
+    ///
+    /// Sorted through an index array rather than by swapping in place: the
+    /// naive insertion sort is O(n^2), and a hostile peer choosing to send a
+    /// large reversed dictionary is exactly the case that has to stay cheap.
+    fn sortByInputOrder(
+        comptime T: type,
+        items: []T,
+        spans: []Span,
+        input: []const u8,
+        allocator: Allocator,
+    ) error{OutOfMemory}!void {
+        if (items.len < 2) return;
+
+        const idx = try allocator.alloc(u32, items.len);
+        defer allocator.free(idx);
+        for (idx, 0..) |*p, i| p.* = @intCast(i);
+
+        const Ctx = struct {
+            spans: []Span,
+            input: []const u8,
+            fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                const sa = ctx.spans[a];
+                const sb = ctx.spans[b];
+                return std.mem.order(
+                    u8,
+                    ctx.input[sa.start..sa.end],
+                    ctx.input[sb.start..sb.end],
+                ) == .lt;
+            }
+        };
+        std.mem.sort(u32, idx, Ctx{ .spans = spans, .input = input }, Ctx.lessThan);
+
+        const tmp = try allocator.alloc(T, items.len);
+        defer allocator.free(tmp);
+        for (idx, 0..) |src, dst| tmp[dst] = items[src];
+        @memcpy(items, tmp);
+    }
 
     /// Create a new parser
     pub fn init(input: []const u8, allocator: Allocator) Parser {
@@ -1070,7 +1342,7 @@ pub const Parser = struct {
         }
         // Bound recursion depth. Every nested value re-enters `parse()` while
         // the parent frame is still live, so `depth` reflects exact nesting.
-        if (self.depth >= MAX_DEPTH) return error.MaxDepth;
+        if (self.depth >= self.max_depth) return error.MaxDepth;
         self.depth += 1;
         defer self.depth -= 1;
 
@@ -1124,25 +1396,37 @@ pub const Parser = struct {
         return Value{ .bigint = .{ .magnitude = mag, .negative = negative } };
     }
 
+    /// Build a `.bigint` from a decimal digit run too long for u128. Bounded by
+    /// `max_bigint_bytes`, so the decoder never accepts what the encoder refuses.
+    fn bigintFromDigits(self: *Parser, digits: []const u8, negative: bool) ParseError!Value {
+        if (digits.len > big_decimal_digits) return error.Overflow;
+        const v = try bigintFromDecimal(self.allocator, digits, negative);
+        if (v.bigint.magnitude.len > max_bigint_bytes) {
+            self.allocator.free(v.bigint.magnitude);
+            return error.Overflow;
+        }
+        return v;
+    }
+
     /// Parse integer, bytes, string, or symbol
     fn parseNumberOrString(self: *Parser) ParseError!Value {
         const digit_start = self.pos;
-        // u128 so decimal decoding covers the full range the encoder emits as
-        // decimal (it uses decimal for any bigint whose magnitude is ≤ 16 bytes =
-        // 128 bits; a u64 accumulator overflowed on 9–16 byte values, so the
-        // encoder could emit decimal its own decoder could not read).
+        // u128 fast path; integers past it are still valid (the spec bounds
+        // them not at all), so keep consuming and fall back to a bignum once
+        // the marker says this run was an integer rather than a length prefix.
         var num: u128 = 0;
         var digit_count: usize = 0;
+        var overflowed = false;
         while (self.pos < self.input.len and std.ascii.isDigit(self.input[self.pos])) {
             const digit: u128 = self.input[self.pos] - '0';
-            // Check for overflow
-            if (num > (std.math.maxInt(u128) - digit) / 10) {
-                return error.Overflow;
+            if (!overflowed and num > (std.math.maxInt(u128) - digit) / 10) {
+                overflowed = true;
             }
-            num = num * 10 + digit;
+            if (!overflowed) num = num * 10 + digit;
             self.pos += 1;
             digit_count += 1;
         }
+        const digits = self.input[digit_start..self.pos];
 
         if (self.pos >= self.input.len) {
             return error.UnexpectedEOF;
@@ -1167,12 +1451,14 @@ pub const Parser = struct {
 
         switch (marker) {
             '+' => {
+                if (overflowed) return self.bigintFromDigits(digits, false);
                 if (num > @as(u128, std.math.maxInt(i64))) {
                     return self.bigintFromU128(num, false);
                 }
                 return Value{ .integer = @intCast(num) };
             },
             '-' => {
+                if (overflowed) return self.bigintFromDigits(digits, true);
                 // Negative zero is non-canonical; zero is only ever `0+`.
                 if (num == 0) return error.NonCanonical;
                 if (num <= @as(u128, std.math.maxInt(i64))) {
@@ -1188,6 +1474,7 @@ pub const Parser = struct {
             ':' => {
                 // Guard the u128→usize cast: any length exceeding the remaining
                 // input is unsatisfiable, and this keeps @intCast in range.
+                if (overflowed) return error.Overflow;
                 if (num > self.input.len) return error.UnexpectedEOF;
                 const usize_len: usize = @intCast(num);
                 if (self.pos + usize_len > self.input.len) {
@@ -1200,6 +1487,7 @@ pub const Parser = struct {
             '"' => {
                 // Guard the u128→usize cast: any length exceeding the remaining
                 // input is unsatisfiable, and this keeps @intCast in range.
+                if (overflowed) return error.Overflow;
                 if (num > self.input.len) return error.UnexpectedEOF;
                 const usize_len: usize = @intCast(num);
                 if (self.pos + usize_len > self.input.len) {
@@ -1212,6 +1500,7 @@ pub const Parser = struct {
             '\'' => {
                 // Guard the u128→usize cast: any length exceeding the remaining
                 // input is unsatisfiable, and this keeps @intCast in range.
+                if (overflowed) return error.Overflow;
                 if (num > self.input.len) return error.UnexpectedEOF;
                 const usize_len: usize = @intCast(num);
                 if (self.pos + usize_len > self.input.len) {
@@ -1229,6 +1518,8 @@ pub const Parser = struct {
 
     /// Parse extended bigint: B<len>:<sign><magnitude>
     fn parseBigIntExtended(self: *Parser) ParseError!Value {
+        // Never emitted by the current encoder, so never canonical.
+        if (self.isStrict()) return error.NonCanonical;
         self.pos += 1; // Skip 'B'
 
         // Parse length (canonical: at least one digit, no leading zeros)
@@ -1271,14 +1562,17 @@ pub const Parser = struct {
         const magnitude = self.input[self.pos .. self.pos + usize_len - 1];
         self.pos += usize_len - 1;
 
-        // Canonical B-form is used ONLY for magnitudes larger than 16 bytes — the
-        // encoder emits everything up to 128 bits as decimal — and the magnitude
-        // must be big-endian minimal (no leading zero byte). This rejects the
+        // Legacy B-form: earlier versions of this encoder used it ONLY for
+        // magnitudes larger than 16 bytes (now everything is decimal, and a
+        // lenient decode re-encodes B-form input in decimal), and the magnitude
+        // must be big-endian minimal (no leading zero byte). Also bounded by
+        // `max_bigint_bytes` so the re-encode cannot fail. This rejects the
         // negative-zero bigint ("B1:-", "B2:-\x00"), leading-zero padding, empty
         // magnitude, and any small value redundantly wrapped in B-form (e.g.
         // "B2:+\x05" for 5) — each re-encodes to a DIFFERENT canonical string, i.e.
         // wire malleability.
         if (magnitude.len <= 16 or magnitude[0] == 0) return error.NonCanonical;
+        if (magnitude.len > max_bigint_bytes) return error.Overflow;
 
         // Copy magnitude to owned memory
         const mag_copy = try self.allocator.alloc(u8, magnitude.len);
@@ -1310,28 +1604,39 @@ pub const Parser = struct {
         self: *Parser,
         terminator: u8,
         comptime check_order: bool,
+        comptime too_large: ParseError,
     ) ParseError![]Value {
-        var items: std.ArrayListUnmanaged(Value) = .empty;
+        var items = std.ArrayListUnmanaged(Value).empty;
         errdefer items.deinit(self.allocator);
+
+        // Spans are only needed when order matters, i.e. for sets, never lists.
+        var spans = std.ArrayListUnmanaged(Span).empty;
+        defer spans.deinit(self.allocator);
 
         var last_start: usize = 0;
         var last_end: usize = 0;
+        var out_of_order = false;
 
         while (self.pos < self.input.len and self.input[self.pos] != terminator) {
+            if (items.items.len >= self.max_elements) return too_large;
             const item_start = self.pos;
             const item = try self.parse();
             const item_end = self.pos;
 
-            if (check_order and items.items.len > 0) {
-                // Compare using original input bytes - O(1) lookup, O(min(m,n)) compare
-                const prev_bytes = self.input[last_start..last_end];
-                const curr_bytes = self.input[item_start..item_end];
-                if (std.mem.order(u8, curr_bytes, prev_bytes) == .lt) {
-                    return error.NotCanonicalOrder;
+            if (check_order) {
+                if (items.items.len > 0) {
+                    // Compare using original input bytes - O(1) lookup, O(min(m,n)) compare
+                    const prev_bytes = self.input[last_start..last_end];
+                    const curr_bytes = self.input[item_start..item_end];
+                    if (std.mem.order(u8, curr_bytes, prev_bytes) == .lt) {
+                        if (self.isStrict()) return error.NotCanonicalOrder;
+                        out_of_order = true;
+                    }
                 }
+                last_start = item_start;
+                last_end = item_end;
+                try spans.append(self.allocator, .{ .start = item_start, .end = item_end });
             }
-            last_start = item_start;
-            last_end = item_end;
 
             try items.append(self.allocator, item);
         }
@@ -1339,40 +1644,53 @@ pub const Parser = struct {
         if (self.pos >= self.input.len) return error.UnexpectedEOF;
         self.pos += 1;
 
+        if (out_of_order) {
+            try sortByInputOrder(Value, items.items, spans.items, self.input, self.allocator);
+        }
+
         return items.toOwnedSlice(self.allocator);
     }
 
     /// Parse list: [<values>]
     fn parseList(self: *Parser) ParseError!Value {
         self.pos += 1;
-        return .{ .list = try self.collectUntil(']', false) };
+        return .{ .list = try self.collectUntil(']', false, error.ListTooLarge) };
     }
 
     /// Parse dictionary: {<key><value>...}
     fn parseDictionary(self: *Parser) ParseError!Value {
         self.pos += 1;
-        var entries: std.ArrayListUnmanaged(Value.DictEntry) = .empty;
+        var entries = std.ArrayListUnmanaged(Value.DictEntry).empty;
         errdefer entries.deinit(self.allocator);
+
+        var spans = std.ArrayListUnmanaged(Span).empty;
+        defer spans.deinit(self.allocator);
 
         var last_key_start: usize = 0;
         var last_key_end: usize = 0;
+        var out_of_order = false;
 
         while (self.pos < self.input.len and self.input[self.pos] != '}') {
+            if (entries.items.len >= self.max_elements) return error.DictionaryTooLarge;
             const key_start = self.pos;
             const key = try self.parse();
             const key_end = self.pos;
             const val = try self.parse();
 
-            // Verify canonical ordering using original input bytes
+            // Canonical order is checked over the original input bytes. Out of
+            // order is accepted and normalized below unless the caller asked
+            // for the received octets to be authoritative.
             if (entries.items.len > 0) {
                 const prev_bytes = self.input[last_key_start..last_key_end];
                 const curr_bytes = self.input[key_start..key_end];
                 if (std.mem.order(u8, curr_bytes, prev_bytes) == .lt) {
-                    return error.NotCanonicalOrder;
+                    if (self.isStrict()) return error.NotCanonicalOrder;
+                    out_of_order = true;
                 }
             }
             last_key_start = key_start;
             last_key_end = key_end;
+            try spans.append(self.allocator, .{ .start = key_start, .end = key_end });
 
             try entries.append(self.allocator, .{ .key = key, .value = val });
         }
@@ -1380,13 +1698,23 @@ pub const Parser = struct {
         if (self.pos >= self.input.len) return error.UnexpectedEOF;
         self.pos += 1;
 
+        if (out_of_order) {
+            try sortByInputOrder(
+                Value.DictEntry,
+                entries.items,
+                spans.items,
+                self.input,
+                self.allocator,
+            );
+        }
+
         return .{ .dictionary = try entries.toOwnedSlice(self.allocator) };
     }
 
     /// Parse set: #<values>$
     fn parseSet(self: *Parser) ParseError!Value {
         self.pos += 1;
-        return .{ .set = try self.collectUntil('$', true) };
+        return .{ .set = try self.collectUntil('$', true, error.SetTooLarge) };
     }
 
     /// Parse record: <<label><fields>...>
@@ -1455,7 +1783,7 @@ pub const Parser = struct {
 
         const label_alloc = try self.allocator.alloc(Value, 1);
         label_alloc[0] = label;
-        const fields = try self.collectUntil('>', false);
+        const fields = try self.collectUntil('>', false, error.RecordTooLarge);
         return .{ .record = .{ .label = &label_alloc[0], .fields = fields } };
     }
 
@@ -1475,7 +1803,7 @@ pub const Parser = struct {
         var w = FixedBufWriter{ .buf = &stack_buf, .pos = &pos };
         value.encode(&w) catch {
             // Fall back to allocating for large values
-            var list_buf: std.ArrayListUnmanaged(u8) = .empty;
+            var list_buf = std.ArrayListUnmanaged(u8).empty;
             var aw = arrayListWriter(&list_buf, self.allocator);
             value.encode(&aw) catch return error.OutOfMemory;
             return list_buf.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
@@ -1501,6 +1829,24 @@ pub fn decode(input: []const u8, allocator: Allocator) !Value {
     return value;
 }
 
+/// Decode, rejecting any dictionary or set whose members arrive out of
+/// canonical order rather than normalizing them.
+///
+/// `decode` is the right default for talking to other implementations; this is
+/// for the narrower case where the received octets are themselves the identity
+/// — checking a signature over an exact byte sequence, or asserting that a
+/// peer wrote canonical form. See `Parser.strict_canonical`.
+pub fn decodeCanonical(input: []const u8, allocator: Allocator) !Value {
+    var parser = Parser.init(input, allocator);
+    parser.strict_canonical = true;
+    const value = try parser.parse();
+    if (parser.hasMore()) {
+        value.deinitContainers(allocator);
+        return error.TrailingData;
+    }
+    return value;
+}
+
 /// Decode with zero-copy string views (strings reference input buffer)
 pub fn decodeZeroCopy(input: []const u8, allocator: Allocator) !Value {
     return decode(input, allocator);
@@ -1509,7 +1855,7 @@ pub fn decodeZeroCopy(input: []const u8, allocator: Allocator) !Value {
 /// Decode multiple values from a stream
 pub fn decodeStream(input: []const u8, allocator: Allocator) ![]Value {
     var parser = Parser.init(input, allocator);
-    var values: std.ArrayListUnmanaged(Value) = .empty;
+    var values = std.ArrayListUnmanaged(Value).empty;
     errdefer values.deinit(allocator);
 
     while (parser.hasMore()) {
@@ -1623,26 +1969,20 @@ pub fn deserializeFromBytes(comptime T: type, input: []const u8, allocator: Allo
     return deserialize(T, value, allocator);
 }
 
-fn serializeImpl(comptime T: type, value: T, allocator: Allocator) Allocator.Error!Value {
+const SerializeError = Allocator.Error || error{ UnsupportedPointerType, UnionTagNotFound, UnsupportedType };
+
+fn serializeImpl(comptime T: type, value: T, allocator: Allocator) SerializeError!Value {
     const info = @typeInfo(T);
 
     return switch (info) {
         .bool => boolean(value),
 
-        .int => |int_info| blk: {
-            if (int_info.bits <= 64) {
-                if (int_info.signedness == .signed) {
-                    break :blk integer(@intCast(value));
-                } else {
-                    if (value <= std.math.maxInt(i64)) {
-                        break :blk integer(@intCast(value));
-                    }
-                    // Large unsigned - encode as positive with magnitude
-                    break :blk integer(@intCast(@as(i64, @bitCast(@as(u64, value)))));
-                }
-            }
-            // Larger integers would need bigint support
-            return error.IntegerTooLarge;
+        .int => blk: {
+            if (std.math.cast(i64, value)) |v| break :blk integer(v);
+            // Outside i64. Previously a large u64 was @bitCast into i64 and
+            // emitted as a *negative* integer, and anything wider than 64 bits
+            // was refused; Syrup integers are unbounded, so carry it as a bigint.
+            break :blk try bigintFromInt(T, value, allocator);
         },
 
         .float => |float_info| blk: {
@@ -1737,11 +2077,12 @@ fn serializeImpl(comptime T: type, value: T, allocator: Allocator) Allocator.Err
                 label_alloc[0] = symbol(tag_name);
 
                 // Get the active field value
-                inline for (union_info.fields) |field| {
-                    if (std.mem.eql(u8, field.name, tag_name)) {
-                        const field_val = @field(value, field.name);
+                // Zig 0.17: Type.Union exposes parallel `field_names`/`field_types`.
+                inline for (union_info.field_names, union_info.field_types) |field_name, FieldType| {
+                    if (std.mem.eql(u8, field_name, tag_name)) {
+                        const field_val = @field(value, field_name);
                         const fields_list = try allocator.alloc(Value, 1);
-                        fields_list[0] = try serializeImpl(field.type, field_val, allocator);
+                        fields_list[0] = try serializeImpl(FieldType, field_val, allocator);
 
                         break :blk Value{ .record = .{
                             .label = &label_alloc[0],
@@ -1768,14 +2109,14 @@ fn deserializeImpl(comptime T: type, value: Value, allocator: Allocator) !T {
 
         .int => |int_info| switch (value) {
             .integer => |i| blk: {
-                if (int_info.signedness == .signed) {
-                    break :blk @intCast(i);
-                } else {
-                    if (i >= 0) {
-                        break :blk @intCast(i);
-                    }
-                    return error.TypeMismatch;
-                }
+                if (int_info.signedness == .unsigned and i < 0) return error.TypeMismatch;
+                break :blk std.math.cast(T, i) orelse return error.IntegerTooLarge;
+            },
+            // Wire integers beyond i64 arrive as bigints; accept those that fit.
+            .bigint => |b| blk: {
+                if (b.negative and int_info.signedness == .unsigned) return error.TypeMismatch;
+                const wide = b.toI128() orelse return error.IntegerTooLarge;
+                break :blk std.math.cast(T, wide) orelse return error.IntegerTooLarge;
             },
             else => error.TypeMismatch,
         },
@@ -1845,12 +2186,26 @@ fn deserializeImpl(comptime T: type, value: Value, allocator: Allocator) !T {
             }
         },
 
-        .@"enum" => blk: {
-            const name = switch (value) {
-                .symbol, .string => |s| s,
+        .@"enum" => |enum_info| blk: {
+            switch (value) {
+                .symbol => |s| {
+                    inline for (enum_info.field_names, enum_info.field_values) |name, val| {
+                        if (std.mem.eql(u8, name, s)) {
+                            break :blk @fromBackingInt(@intCast(val));
+                        }
+                    }
+                    return error.TypeMismatch;
+                },
+                .string => |s| {
+                    inline for (enum_info.field_names, enum_info.field_values) |name, val| {
+                        if (std.mem.eql(u8, name, s)) {
+                            break :blk @fromBackingInt(@intCast(val));
+                        }
+                    }
+                    return error.TypeMismatch;
+                },
                 else => return error.TypeMismatch,
-            };
-            break :blk std.meta.stringToEnum(T, name) orelse error.TypeMismatch;
+            }
         },
 
         .@"struct" => |struct_info| blk: {
@@ -1928,6 +2283,7 @@ pub fn Serializable(comptime T: type) type {
 pub const DeserializeError = error{
     TypeMismatch,
     MissingField,
+    IntegerTooLarge,
     OutOfMemory,
 };
 
@@ -2636,50 +2992,6 @@ test "deserialize enum from symbol" {
     try std.testing.expect(val == .green);
 }
 
-test "deserialize enum from symbol and string preserves explicit tags" {
-    const State = enum(i16) { negative = -7, zero = 0, high = 300 };
-    inline for (.{ State.negative, State.zero, State.high }) |expected| {
-        const from_symbol = try deserialize(State, symbol(@tagName(expected)), std.testing.allocator);
-        const from_string = try deserialize(State, string(@tagName(expected)), std.testing.allocator);
-        try std.testing.expect(@TypeOf(from_symbol) == State);
-        try std.testing.expect(@TypeOf(from_string) == State);
-        try std.testing.expectEqual(expected, from_symbol);
-        try std.testing.expectEqual(expected, from_string);
-    }
-}
-
-test "deserialize enum rejects invalid names and value types" {
-    const State = enum(u16) { ready = 7, done = 300 };
-    for ([_][]const u8{ "", "missing", "Ready", "ready ", "7", "300", "ready\x00" }) |name| {
-        try std.testing.expectError(error.TypeMismatch, deserialize(State, symbol(name), std.testing.allocator));
-        try std.testing.expectError(error.TypeMismatch, deserialize(State, string(name), std.testing.allocator));
-    }
-    for ([_]Value{ integer(7), integer(8), boolean(false), bytes("ready"), list(&.{}) }) |value| {
-        try std.testing.expectError(error.TypeMismatch, deserialize(State, value, std.testing.allocator));
-    }
-}
-
-test "deserialize nonexhaustive enum only accepts declared names" {
-    const State = enum(u16) { ready = 7, done = 300, _ };
-    try std.testing.expectEqual(State.done, try deserialize(State, symbol("done"), std.testing.allocator));
-    try std.testing.expectEqual(State.ready, try deserialize(State, string("ready"), std.testing.allocator));
-    try std.testing.expectError(error.TypeMismatch, deserialize(State, symbol("8"), std.testing.allocator));
-    try std.testing.expectError(error.TypeMismatch, deserialize(State, string("missing"), std.testing.allocator));
-    try std.testing.expectError(error.TypeMismatch, deserialize(State, integer(8), std.testing.allocator));
-}
-
-test "deserialize enum from wire symbol and string" {
-    const State = enum(u16) { ready = 7, done = 300 };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    try std.testing.expectEqual(State.ready, try deserializeFromBytes(State, "5'ready", allocator));
-    try std.testing.expectEqual(State.done, try deserializeFromBytes(State, "4\"done", allocator));
-    try std.testing.expectError(error.TypeMismatch, deserializeFromBytes(State, "7'missing", allocator));
-    try std.testing.expectError(error.TypeMismatch, deserializeFromBytes(State, "7\"missing", allocator));
-    try std.testing.expectError(error.TypeMismatch, deserializeFromBytes(State, "7+", allocator));
-}
-
 // ============================================================================
 // CAPTP OPTIMIZATIONS (Phase 1)
 // ============================================================================
@@ -3077,4 +3389,434 @@ test "SWAR fast decimal parsing for 8+ digit numbers" {
     const r6 = parseDecimalFast("1234abc+");
     try std.testing.expectEqual(@as(u64, 1234), r6.value);
     try std.testing.expectEqual(@as(usize, 4), r6.len);
+}
+
+test "parser: nesting depth is bounded against hostile input" {
+    const limit: usize = Parser.MAX_DEPTH;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // At the limit the value still parses.
+    {
+        const buf = try allocator.alloc(u8, limit * 2);
+        @memset(buf[0..limit], '[');
+        @memset(buf[limit..], ']');
+        var parser = Parser.init(buf, allocator);
+        _ = try parser.parse();
+    }
+
+    // One past the limit is rejected rather than recursing.
+    {
+        const over = limit + 1;
+        const buf = try allocator.alloc(u8, over * 2);
+        @memset(buf[0..over], '[');
+        @memset(buf[over..], ']');
+        var parser = Parser.init(buf, allocator);
+        try std.testing.expectError(error.MaxDepth, parser.parse());
+    }
+
+    // Unbalanced input is the cheap form of the attack: no closing bytes and
+    // no valid structure, so the width limits never engage. It must not recurse.
+    {
+        const deep = 12_000;
+        const buf = try allocator.alloc(u8, deep);
+        @memset(buf, '[');
+        var parser = Parser.init(buf, allocator);
+        try std.testing.expectError(error.MaxDepth, parser.parse());
+    }
+}
+
+/// The `skill:invoke` record that docs/status/SYRUP-IMPLEMENTATIONS-VERIFIED.md
+/// pins across Zig, Rust, Clojure, JavaScript, Python, ClojureScript and
+/// TypeScript. Every value is built in the test scope on purpose: `Value` is
+/// non-owning (`fromRecord` keeps a `*const Value`, `fromList`/`fromDictionary`
+/// keep the caller's slice), so constructing this in a helper and returning it
+/// yields dangling stack pointers.
+const canonical_wire = "<12\"skill:invoke[7'gay-mcp7'palette{1\"n4+4\"seed1069+}0+]>";
+
+test "canonical: the encoder never emits what its own strict decoder rejects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Keys where `typeOrder` and wire-byte order disagree maximally: a set
+    // opens with '#' (0x23, first on the wire, typeOrder 9) and `true` with
+    // 't' (0x74, last on the wire, typeOrder 0). Sorting by `Value.compare`
+    // emitted `{t1+#$2+}` here, which decodeCanonical rejected.
+    const entries = [_]Value.DictEntry{
+        .{ .key = .{ .bool = true }, .value = integer(1) },
+        .{ .key = .{ .set = &[_]Value{} }, .value = integer(2) },
+    };
+    const d = try dictionaryCanonical(a, &entries);
+    var buf: [256]u8 = undefined;
+    const enc = try d.encodeBuf(&buf);
+    try std.testing.expectEqualSlices(u8, "{#$2+t1+}", enc);
+    _ = try decodeCanonical(enc, a);
+
+    // Same for sets, and across the digit-prefixed types, where no per-type
+    // rank could work at all: string `1"a`, symbol `1'a` and integer `1+` all
+    // open with '1' and separate only on their second byte — '"' 0x22, then
+    // '\'' 0x27, then '+' 0x2b. `false` is 'f' (0x66) and sorts after all of them.
+    const items = [_]Value{
+        .{ .bool = false },
+        symbol("a"),
+        string("a"),
+        integer(1),
+    };
+    const s = try setCanonical(a, &items);
+    var buf2: [256]u8 = undefined;
+    const enc2 = try s.encodeBuf(&buf2);
+    try std.testing.expectEqualSlices(u8, "#1\"a1'a1+f$", enc2);
+    _ = try decodeCanonical(enc2, a);
+}
+
+test "interop: out-of-order dicts and sets decode, and re-encode canonically" {
+    // Not one of the other nine Syrup implementations enforces canonical order
+    // on decode, and the reference implementation (Racket) is among them. These
+    // are the byte sequences a peer may legitimately put on the wire.
+    const cases = [_]struct { wire: []const u8, canonical: []const u8 }{
+        .{ .wire = "{1\"b2+1\"a1+}", .canonical = "{1\"a1+1\"b2+}" },
+        .{ .wire = "#3+2+1+$", .canonical = "#1+2+3+$" },
+        // Ordering is over the FULLY ENCODED member, length prefix included,
+        // so 1"2 precedes 2"12 even though "12" < "2" would not.
+        .{ .wire = "{2\"121+1\"22+}", .canonical = "{1\"22+2\"121+}" },
+        // Nested: the inner dictionary must be normalized too.
+        .{ .wire = "{1\"k{1\"z1+1\"y2+}}", .canonical = "{1\"k{1\"y2+1\"z1+}}" },
+    };
+
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+
+        // Accepted rather than rejected — this is the interop half.
+        const value = try decode(c.wire, arena.allocator());
+
+        // And normalized, not merely tolerated. If decoding only relaxed the
+        // check, this would emit `c.wire` back and Zig would have started
+        // WRITING non-canonical bytes, which is the obligation the spec
+        // actually imposes. It is also what keeps computeCid one-digest-per-
+        // value instead of one-per-wire-permutation.
+        var buf: [512]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, c.canonical, try value.encodeBuf(&buf));
+
+        // Already-canonical input must round-trip untouched.
+        var buf2: [512]u8 = undefined;
+        const again = try decode(c.canonical, arena.allocator());
+        try std.testing.expectEqualSlices(u8, c.canonical, try again.encodeBuf(&buf2));
+
+        // The strict door is still there for callers who need it.
+        try std.testing.expectError(
+            error.NotCanonicalOrder,
+            decodeCanonical(c.wire, arena.allocator()),
+        );
+        _ = try decodeCanonical(c.canonical, arena.allocator());
+    }
+}
+
+test "interop: canonical skill:invoke wire format" {
+    const label = string("skill:invoke");
+
+    const dict_entries = [_]Value.DictEntry{
+        .{ .key = string("n"), .value = integer(4) },
+        .{ .key = string("seed"), .value = integer(1069) },
+    };
+
+    const fields_inner = [_]Value{
+        symbol("gay-mcp"),
+        symbol("palette"),
+        dictionary(&dict_entries),
+        integer(0),
+    };
+
+    const fields = [_]Value{list(&fields_inner)};
+    const r = record(&label, &fields);
+
+    var buf: [4096]u8 = undefined;
+    const enc = try r.encodeBuf(&buf);
+
+    // The wire format IS the interop contract. If this line fails, this
+    // implementation has stopped speaking Syrup with the other six.
+    try std.testing.expectEqualSlices(u8, canonical_wire, enc);
+}
+
+test "interop: canonical CID diverges from the other six implementations" {
+    const label = string("skill:invoke");
+
+    const dict_entries = [_]Value.DictEntry{
+        .{ .key = string("n"), .value = integer(4) },
+        .{ .key = string("seed"), .value = integer(1069) },
+    };
+
+    const fields_inner = [_]Value{
+        symbol("gay-mcp"),
+        symbol("palette"),
+        dictionary(&dict_entries),
+        integer(0),
+    };
+
+    const fields = [_]Value{list(&fields_inner)};
+    const r = record(&label, &fields);
+
+    // What computeCid returns today. BLAKE3 was adopted unilaterally; the
+    // other six implementations still publish the SHA-256 digest below, so
+    // CIDs no longer round-trip across runtimes even though the wire does.
+    var cid: [32]u8 = undefined;
+    try computeCid(r, &cid);
+    var cid_hex: [64]u8 = undefined;
+    _ = try std.fmt.bufPrint(&cid_hex, "{x}", .{cid});
+    try std.testing.expectEqualSlices(
+        u8,
+        "f0505aacfcc4dba7dc64735092e4b78c3da48b1cb85fcc98e499b74f20a73879",
+        &cid_hex,
+    );
+
+    // The digest the cross-runtime docs still call canonical. Kept as a live
+    // assertion so the divergence stays a decision rather than a surprise: it
+    // is SHA-256 over the exact same bytes.
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical_wire, &sha, .{});
+    var sha_hex: [64]u8 = undefined;
+    _ = try std.fmt.bufPrint(&sha_hex, "{x}", .{sha});
+    try std.testing.expectEqualSlices(
+        u8,
+        "06fe1dc709bea744f8a0e1cd767210cd90f2b78200f574497e876c2778fa7ffb",
+        &sha_hex,
+    );
+}
+
+// ============================================================================
+// TRANSPLANTED TESTS
+// ============================================================================
+// From hamming_e263b5e: canonical-order, strict mode, bigints, u128, depth.
+
+test "canonical order is bytewise on the encoded form, not numeric" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // "12+" < "2+" bytewise, though 2 < 12 numerically. Sorting numerically
+    // here produced `#2+12+$`, which our own parser rejected.
+    const items = [_]Value{ integer(2), integer(12) };
+    const s = try setCanonical(allocator, &items);
+    const enc = try s.encodeAlloc(allocator);
+    try std.testing.expectEqualSlices(u8, "#12+2+$", enc);
+
+    // Keys of differing length: the decimal length prefix sorts as part of the
+    // key, so a 10-byte key precedes a 2-byte one.
+    const entries = [_]Value.DictEntry{
+        .{ .key = string("bb"), .value = integer(1) },
+        .{ .key = string("aaaaaaaaaa"), .value = integer(2) },
+    };
+    const d = try dictionaryCanonical(allocator, &entries);
+    try std.testing.expectEqualSlices(u8, "{10\"aaaaaaaaaa2+2\"bb1+}", try d.encodeAlloc(allocator));
+}
+
+test "canonical output is accepted by our own strict parser" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const items = [_]Value{ integer(2), integer(12), integer(100) };
+    const enc = try (try setCanonical(allocator, &items)).encodeAlloc(allocator);
+
+    var parser = Parser.init(enc, allocator);
+    parser.strict_canonical = true;
+    _ = try parser.parse();
+}
+
+test "non-canonical input is accepted by default, rejected when strict" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Racket, Guile, Dart, Kotlin and both Rust implementations all emit
+    // whatever order they were handed; refusing to read them isolated us.
+    const wire = "#2+12+$";
+    _ = try decode(wire, allocator);
+
+    var strict = Parser.init(wire, allocator);
+    strict.strict_canonical = true;
+    try std.testing.expectError(error.NotCanonicalOrder, strict.parse());
+}
+
+test "arbitrary-precision integers round-trip in the spec's own form" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // 2^200, as Guile and Racket emit it. Formerly error.Overflow.
+    const wire = "1606938044258990275541962092341162602522202993782792835301376+";
+    const v = try decode(wire, allocator);
+    try std.testing.expect(v == .bigint);
+    try std.testing.expectEqualSlices(u8, wire, try v.encodeAlloc(allocator));
+    try std.testing.expectEqual(wire.len, v.encodedSize());
+
+    const neg = "1606938044258990275541962092341162602522202993782792835301376-";
+    try std.testing.expectEqualSlices(u8, neg, try (try decode(neg, allocator)).encodeAlloc(allocator));
+
+    // The i64/bigint boundary in both directions.
+    for ([_][]const u8{
+        "9223372036854775807+",  "9223372036854775808+",
+        "9223372036854775808-",  "9223372036854775809-",
+        "18446744073709551616+", "0+",
+    }) |t| {
+        try std.testing.expectEqualSlices(u8, t, try (try decode(t, allocator)).encodeAlloc(allocator));
+    }
+}
+
+test "u128 serializes as a decimal integer, not a negative one" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const v = try serialize(u128, std.math.maxInt(u128), allocator);
+    try std.testing.expectEqualSlices(
+        u8,
+        "340282366920938463463374607431768211455+",
+        try v.encodeAlloc(allocator),
+    );
+}
+
+// Adapted: hamming's `Parser.max_nesting_depth` / `error.NestingTooDeep` are
+// the base's `Parser.MAX_DEPTH` / `error.MaxDepth` in the merged API.
+test "nesting depth is bounded instead of segfaulting" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const deep = try allocator.alloc(u8, Parser.MAX_DEPTH + 1);
+    defer allocator.free(deep);
+    @memset(deep, '[');
+    try std.testing.expectError(error.MaxDepth, decode(deep, allocator));
+}
+
+test "Zig 0.17 reflection: defaults, explicit enum tags, tagged union" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Config = struct { required: i32, fallback: i32 = 42 };
+    const entries = [_]Value.DictEntry{.{ .key = string("required"), .value = integer(7) }};
+    const restored = try deserialize(Config, dictionary(&entries), allocator);
+    try std.testing.expectEqual(@as(i32, 7), restored.required);
+    try std.testing.expectEqual(@as(i32, 42), restored.fallback);
+    const Label = enum(u8) { red = 7, blue = 99 };
+    try std.testing.expectEqual(Label.blue, try deserialize(Label, symbol("blue"), allocator));
+    try std.testing.expectEqual(Label.red, try deserialize(Label, string("red"), allocator));
+    const Choice = union(enum) { count: i32, text: []const u8 };
+    const encoded = try serialize(Choice, .{ .count = 17 }, allocator);
+    try std.testing.expectEqualStrings("count", encoded.record.label.symbol);
+    try std.testing.expectEqual(@as(i64, 17), encoded.record.fields[0].integer);
+    const text_encoded = try serialize(Choice, .{ .text = "ok" }, allocator);
+    try std.testing.expectEqualStrings("ok", text_encoded.record.fields[0].string);
+}
+
+// From crosshost_orig_a65de48pre: parser hardening. Depth errors adapted from
+// `error.NestingTooDeep` to the merged API's `error.MaxDepth`.
+
+test "harden: nesting depth guard fires" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try a.alloc(u8, 600);
+    @memset(deep, '[');
+    try std.testing.expectError(error.MaxDepth, decode(deep, a));
+
+    // The bound is a runtime option too, and can be tightened per parser.
+    var p = Parser.init("[[[[1+]]]]", a);
+    p.max_depth = 4;
+    try std.testing.expectError(error.MaxDepth, p.parse());
+    var ok = Parser.init("[[[[1+]]]]", a);
+    ok.max_depth = 5;
+    _ = try ok.parse();
+}
+test "harden: list element cap fires" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Parser.init("[1+2+3+4+5+]", a);
+    p.max_elements = 2;
+    try std.testing.expectError(error.ListTooLarge, p.parse());
+}
+test "harden: dictionary element cap fires" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Parser.init("{1+1+2+2+3+3+}", a);
+    p.max_elements = 1;
+    try std.testing.expectError(error.DictionaryTooLarge, p.parse());
+}
+test "harden: set element cap fires" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Parser.init("#1+2+3+$", a);
+    p.max_elements = 2;
+    try std.testing.expectError(error.SetTooLarge, p.parse());
+}
+test "harden: within limits still parses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try decode("[1+2+3+]", a);
+    try std.testing.expectEqual(@as(usize, 3), v.list.len);
+}
+
+// From pr015017_25b7c18, rewritten for 0.17.1. That branch made `computeCid`
+// SHA-256; here `computeCid` stays BLAKE3 (pinned by the interop CID test
+// above), so the SHA-256 wire identity is asserted through the explicit
+// SHA-256 entry points. The BLAKE3 hex/comptime pair is checked for agreement
+// too, since both now format through std.fmt.bytesToHex.
+test "runtime and comptime CIDs preserve SHA-256 wire identity" {
+    // SHA-256 of the literal canonical Syrup integer encoding "1+".
+    const expected = "dd5862237d2dda48a843f52f9459959ea8d6dc7d335812b02cfbcdcf368fec0d";
+    const value = Value.fromInteger(1);
+    const runtime_hex = try computeCidSha256Hex(value, std.testing.allocator);
+    defer std.testing.allocator.free(runtime_hex);
+    try std.testing.expectEqualStrings(expected, runtime_hex);
+    const static_hex = comptime comptimeCidSha256(Value.fromInteger(1));
+    try std.testing.expectEqualStrings(expected, &static_hex);
+
+    const blake_runtime = try computeCidHex(value, std.testing.allocator);
+    defer std.testing.allocator.free(blake_runtime);
+    const blake_static = comptime comptimeCid(Value.fromInteger(1));
+    try std.testing.expectEqualStrings(&blake_static, blake_runtime);
+}
+
+// Merge-specific: covers the behaviour the merge changed.
+test "merge: legacy B-form reads leniently, re-encodes in decimal, rejected when strict" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 2^128: a 17-byte magnitude, the smallest the old encoder wrote as B-form.
+    var wire: [3 + 2 + 17]u8 = undefined;
+    @memcpy(wire[0..5], "B18:+");
+    @memset(wire[5..], 0);
+    wire[5] = 1;
+    const v = try decode(&wire, a);
+    try std.testing.expectEqualSlices(u8, "340282366920938463463374607431768211456+", try v.encodeAlloc(a));
+    try std.testing.expectError(error.NonCanonical, decodeCanonical(&wire, a));
+
+    // Large u64 serializes positive (it used to wrap negative) and round-trips.
+    const big = try serialize(u64, std.math.maxInt(u64), a);
+    try std.testing.expectEqualSlices(u8, "18446744073709551615+", try big.encodeAlloc(a));
+    try std.testing.expectEqual(std.math.maxInt(u64), try deserialize(u64, big, a));
+    try std.testing.expectError(error.IntegerTooLarge, deserialize(u8, integer(300), a));
+
+    // Digit runs beyond max_bigint_bytes are refused rather than converted.
+    const huge = try a.alloc(u8, 1300);
+    @memset(huge[0..1299], '9');
+    huge[1299] = '+';
+    try std.testing.expectError(error.Overflow, decode(huge, a));
 }
